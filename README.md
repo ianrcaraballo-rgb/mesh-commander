@@ -10,7 +10,7 @@ as a MeshCore companion on Linux, so no phone and no extra radio are needed.
   and per-contact telemetry permissions.
 - **Map**: OpenStreetMap with every located node; tiles you've viewed stay available offline.
   Gamepad: A zooms in, B zooms out, D-pad pans.
-- **Radio**: node name, location (from the uConsole GPS via gpsd), adverts with or without your location,
+- **Radio**: node name, your public key and a QR code to share your contact, location (from the uConsole GPS via gpsd), adverts with or without your location,
   TX power, telemetry sharing and channels (#hashtag or private).
 - Keys: F11 full screen, Ctrl+1–4 tabs, Ctrl+F search, Ctrl+N join channel, Enter send.
 

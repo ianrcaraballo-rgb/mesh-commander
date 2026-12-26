@@ -1053,6 +1053,83 @@ class MapPage(QWidget):
 
 
 # --------------------------------------------------------------------------- radio page
+def qr_pixmap(text: str, size: int) -> QPixmap:
+    """Black-on-white QR code (segno), drawn with a quiet zone."""
+    import segno
+    m = segno.make(text, error="m").matrix
+    n = len(m) + 8
+    cell = max(1, size // n)
+    pm = QPixmap(cell * n, cell * n)
+    pm.fill(QColor("white"))
+    p = QPainter(pm)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("black"))
+    for y, row in enumerate(m):
+        for x, v in enumerate(row):
+            if v:
+                p.drawRect((x + 4) * cell, (y + 4) * cell, cell, cell)
+    p.end()
+    return pm
+
+
+class ShareDialog(QDialog):
+    """Your contact as a QR code (the MeshCore app's contact format), key and advert link."""
+
+    def __init__(self, app: "MainWindow", me: dict) -> None:
+        super().__init__(app)
+        from urllib.parse import quote
+        self.app = app
+        self.setWindowTitle("Share my contact")
+        self.setStyleSheet(STYLE + f"QDialog {{ background:{PANEL}; }}")
+        pk, name = me["public_key"], me.get("name", "")
+        qr_text = f"meshcore://contact/add?name={quote(name)}&public_key={pk}&type=1"
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(22, 22, 22, 22)
+        lay.setSpacing(22)
+        q = QLabel()
+        q.setPixmap(qr_pixmap(qr_text, 300))
+        lay.addWidget(q, 0, Qt.AlignmentFlag.AlignTop)
+        col = QVBoxLayout()
+        col.addWidget(label(name or "This node", "title"))
+        col.addWidget(label("Scan with the MeshCore app on a phone (Contacts, then the QR scanner) "
+                            "to add this uConsole.", "sub", wrap=True))
+        col.addSpacing(8)
+        col.addWidget(label("PUBLIC KEY", "cardtitle"))
+        k = QLineEdit(pk)
+        k.setReadOnly(True)
+        k.setMinimumWidth(460)
+        col.addWidget(k)
+        self.link = ""
+        row = QHBoxLayout()
+        b = QPushButton("Copy key")
+        b.clicked.connect(lambda: self._copy(pk, "Public key copied"))
+        row.addWidget(b)
+        self.lb = QPushButton("Copy contact link")
+        self.lb.setToolTip("Your signed advert as a meshcore:// link: paste it into "
+                           "Import contact in another MeshCore app")
+        self.lb.setEnabled(False)
+        self.lb.clicked.connect(lambda: self._copy(self.link, "Contact link copied"))
+        row.addWidget(self.lb)
+        row.addStretch(1)
+        col.addLayout(row)
+        col.addStretch(1)
+        d = QPushButton("Done")
+        d.setObjectName("primary")
+        d.clicked.connect(self.accept)
+        col.addWidget(d, 0, Qt.AlignmentFlag.AlignRight)
+        lay.addLayout(col, 1)
+        app.radio.contact_link.connect(self._got_link)
+        app.radio.call(app.radio.export_self)
+
+    def _got_link(self, uri: str) -> None:
+        self.link = uri
+        self.lb.setEnabled(bool(uri))
+
+    def _copy(self, text: str, msg: str) -> None:
+        QGuiApplication.clipboard().setText(text)
+        self.app.show_toast(msg)
+
+
 class RadioPage(QScrollArea):
     def __init__(self, app: "MainWindow") -> None:
         super().__init__()
@@ -1087,6 +1164,17 @@ class RadioPage(QScrollArea):
         self.key = label("", "sub", wrap=True)
         self.key.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         fl.addWidget(self.key)
+        row = QHBoxLayout()
+        b = QPushButton("Share my contact")
+        b.setObjectName("primary")
+        b.setToolTip("QR code to scan with the MeshCore phone app, plus your key and contact link to copy")
+        b.clicked.connect(self._share_dialog)
+        row.addWidget(b)
+        b = QPushButton("Copy key")
+        b.clicked.connect(self._copy_key)
+        row.addWidget(b)
+        row.addStretch(1)
+        fl.addLayout(row)
         self.fw = label("", "sub")
         fl.addWidget(self.fw)
         fl.addStretch(1)
@@ -1224,10 +1312,24 @@ class RadioPage(QScrollArea):
         grid.setColumnStretch(1, 1)
         outer.addStretch(1)
 
+    def _copy_key(self) -> None:
+        pk = self.app.radio.me.get("public_key", "")
+        if pk:
+            QGuiApplication.clipboard().setText(pk)
+            self.app.show_toast("Public key copied")
+
+    def _share_dialog(self) -> None:
+        me = self.app.radio.me
+        if not me.get("public_key"):
+            self.app.show_toast("Not connected to the radio")
+            return
+        ShareDialog(self.app, me).exec()
+
     def set_self(self, me: dict) -> None:
         if not self.name.hasFocus():
             self.name.setText(me.get("name", ""))
-        self.key.setText(f"Key {me.get('public_key', '')[:16]}…")
+        pk = me.get("public_key", "")
+        self.key.setText("Public key " + " ".join(pk[i:i + 8] for i in range(0, len(pk), 8)))
         if not (self.lat.hasFocus() or self.lon.hasFocus()):
             self.lat.setValue(me.get("adv_lat") or 0)
             self.lon.setValue(me.get("adv_lon") or 0)

@@ -139,7 +139,8 @@ class Radio(QObject):
     device = pyqtSignal(dict)
     stats = pyqtSignal(dict)
     toast = pyqtSignal(str)
-    telemetry = pyqtSignal(str, object)      # pubkey ('self' for this node), list of LPP readings or None
+    telemetry = pyqtSignal(str, object)
+    contact_link = pyqtSignal(str)      # pubkey ('self' for this node), list of LPP readings or None
     node_status = pyqtSignal(str, object)    # pubkey, status dict or None
     busy = pyqtSignal(str, bool)             # pubkey, request in flight
 
@@ -490,6 +491,10 @@ class Radio(QObject):
         self.contacts.emit(self.contact_map)
         name = contact.get("adv_name", "")
         self.toast.emit(f"{name} added to favourites" if on else f"{name} removed from favourites")
+
+    async def export_self(self) -> None:
+        r = await self.mc.commands.export_contact()
+        self.contact_link.emit(r.payload.get("uri", "") if r and r.type == EventType.CONTACT_URI else "")
 
     async def set_contact_flags(self, contact: dict, flags: int) -> None:
         r = await self.mc.commands.change_contact_flags(contact, flags)
