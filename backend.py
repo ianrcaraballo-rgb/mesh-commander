@@ -140,7 +140,8 @@ class Radio(QObject):
     stats = pyqtSignal(dict)
     toast = pyqtSignal(str)
     telemetry = pyqtSignal(str, object)
-    contact_link = pyqtSignal(str)      # pubkey ('self' for this node), list of LPP readings or None
+    contact_link = pyqtSignal(str)
+    rpt = pyqtSignal(str, str, object)   # repeater public key, kind, data (remote admin)      # pubkey ('self' for this node), list of LPP readings or None
     node_status = pyqtSignal(str, object)    # pubkey, status dict or None
     busy = pyqtSignal(str, bool)             # pubkey, request in flight
 
@@ -288,6 +289,11 @@ class Radio(QObject):
 
     async def _on_dm(self, ev) -> None:
         p = ev.payload
+        if p.get("txt_type") == 1:          # CLI reply from a repeater or room server we manage
+            q = self._cli_queues.get(p.get("pubkey_prefix", "")[:12])
+            if q is not None:
+                q.put_nowait(p.get("text", ""))
+            return
         c = self.contact_by_prefix(p.get("pubkey_prefix", ""))
         key = c["public_key"] if c else p.get("pubkey_prefix", "")
         name = c.get("adv_name") if c else p.get("pubkey_prefix", "?")
@@ -491,6 +497,85 @@ class Radio(QObject):
         self.contacts.emit(self.contact_map)
         name = contact.get("adv_name", "")
         self.toast.emit(f"{name} added to favourites" if on else f"{name} removed from favourites")
+
+    # ---- remote administration of repeaters and room servers
+    @property
+    def _cli_queues(self) -> dict:
+        if not hasattr(self, "_cliq"):
+            self._cliq = {}
+            self._cli_lock = asyncio.Lock()
+        return self._cliq
+
+    async def rpt_login(self, contact: dict, password: str) -> None:
+        pk = contact["public_key"]
+        self.rpt.emit(pk, "busy", "Logging in…")
+        try:
+            r = await self.mc.commands.send_login_sync(contact, password, min_timeout=12)
+        finally:
+            self.rpt.emit(pk, "busy", "")
+        if r and r.type == EventType.LOGIN_SUCCESS:
+            self.rpt.emit(pk, "login", {"ok": True, "admin": bool(r.payload.get("is_admin")),
+                                        "perms": r.payload.get("permissions")})
+        else:
+            self.rpt.emit(pk, "login", {"ok": False})
+
+    async def _cli(self, contact: dict, cmd: str, tries: int = 2) -> Optional[str]:
+        """Send one CLI command and wait for its reply. None when nothing came back."""
+        q = self._cli_queues.setdefault(contact["public_key"][:12], asyncio.Queue())
+        async with self._cli_lock:
+            for _ in range(tries):
+                while not q.empty():            # drop late replies to earlier commands
+                    q.get_nowait()
+                r = await self.mc.commands.send_cmd(contact, cmd)
+                if r is None or r.type == EventType.ERROR:
+                    return None
+                wait = max(10.0, (r.payload.get("suggested_timeout") or 0) / 1000 * 1.5)
+                try:
+                    return await asyncio.wait_for(q.get(), wait)
+                except asyncio.TimeoutError:
+                    continue
+            return None
+
+    async def rpt_get(self, contact: dict, keys: list) -> None:
+        pk = contact["public_key"]
+        for i, key in enumerate(keys):
+            self.rpt.emit(pk, "busy", f"Reading settings {i + 1} of {len(keys)}…")
+            reply = await self._cli(contact, f"get {key}")
+            self.rpt.emit(pk, "value", (key, reply))
+        self.rpt.emit(pk, "busy", "")
+        self.rpt.emit(pk, "values_done", None)
+
+    async def rpt_run(self, contact: dict, cmds: list) -> None:
+        """Run CLI commands in order; each reply is emitted as ("reply", (cmd, text or None))."""
+        pk = contact["public_key"]
+        for i, cmd in enumerate(cmds):
+            shown = cmd if not cmd.startswith(("password ", "set password", "set guest.password")) else cmd.split(" ")[0] + " …"
+            self.rpt.emit(pk, "busy", f"Sending {shown} ({i + 1} of {len(cmds)})…" if len(cmds) > 1 else f"Sending {shown}…")
+            reply = await self._cli(contact, cmd, tries=1 if cmd in ("reboot", "advert", "advert.zerohop") else 2)
+            self.rpt.emit(pk, "reply", (shown, reply))
+        self.rpt.emit(pk, "busy", "")
+        self.rpt.emit(pk, "run_done", None)
+
+    async def rpt_status(self, contact: dict) -> None:
+        pk = contact["public_key"]
+        self.rpt.emit(pk, "busy", "Requesting status…")
+        try:
+            st = await self.mc.commands.req_status_sync(contact, min_timeout=12)
+        finally:
+            self.rpt.emit(pk, "busy", "")
+        if st is not None:
+            st = {k: v for k, v in st.items() if isinstance(v, (int, float, str))}
+            self.store.add_telemetry(pk, "status", st)
+        self.rpt.emit(pk, "status", st)
+
+    async def rpt_neighbours(self, contact: dict) -> None:
+        pk = contact["public_key"]
+        self.rpt.emit(pk, "busy", "Asking for neighbours…")
+        try:
+            res = await self.mc.commands.fetch_all_neighbours(contact, min_timeout=15)
+        finally:
+            self.rpt.emit(pk, "busy", "")
+        self.rpt.emit(pk, "neighbours", res)
 
     async def export_self(self) -> None:
         r = await self.mc.commands.export_contact()

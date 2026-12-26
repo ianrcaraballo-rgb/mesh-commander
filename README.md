@@ -10,9 +10,12 @@ as a MeshCore companion on Linux, so no phone and no extra radio are needed.
   and per-contact telemetry permissions.
 - **Map**: OpenStreetMap with every located node; tiles you've viewed stay available offline.
   Gamepad: A zooms in, B zooms out, D-pad pans.
+- **Manage**: log in to your own repeaters and room servers over the mesh and change their settings
+  (name, location, owner info, repeating, advert intervals, timing, guest access, radio, TX power, admin password),
+  see status and neighbours, advert, sync the clock, reboot, or type any repeater command.
 - **Radio**: node name, your public key and a QR code to share your contact, location (from the uConsole GPS via gpsd), adverts with or without your location,
   TX power, telemetry sharing and channels (#hashtag or private).
-- Keys: F11 full screen, Ctrl+1–4 tabs, Ctrl+F search, Ctrl+N join channel, Enter send.
+- Keys: F11 full screen, Ctrl+1–5 tabs, Ctrl+F search, Ctrl+N join channel, Enter send.
 
 ## Requirements
 

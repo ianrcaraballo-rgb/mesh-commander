@@ -5,7 +5,7 @@ Connects to the MeshCore companion service on 127.0.0.1:5000 (MeshCoreRPI
 driving the internal SX1262). Layout is built for the 1280x720 screen and a
 keyboard: tabs down the left, list and conversation side by side.
 
-Shortcuts: Ctrl+1..4 switch tabs, Ctrl+F search, Ctrl+N join channel,
+Shortcuts: Ctrl+1..5 switch tabs, Ctrl+F search, Ctrl+N join channel,
 Enter sends, Esc returns to the list.
 """
 from __future__ import annotations
@@ -124,6 +124,12 @@ def nav_icon(kind: str, color: str, size: int = 30) -> QIcon:
         path.cubicTo(s * .8, s * .1, s * .9, s * .5, s * .5, s * .9)
         p.drawPath(path)
         p.drawEllipse(QPointF(s * .5, s * .4), s * .1, s * .1)
+    elif kind == "manage":   # repeater tower with a gear-like hub
+        p.drawLine(QPointF(s * .5, s * .3), QPointF(s * .3, s * .9))
+        p.drawLine(QPointF(s * .5, s * .3), QPointF(s * .7, s * .9))
+        p.drawLine(QPointF(s * .38, s * .65), QPointF(s * .62, s * .65))
+        p.drawEllipse(QPointF(s * .5, s * .22), s * .07, s * .07)
+        p.drawArc(QRectF(s * .28, s * .0, s * .44, s * .44), 30 * 16, 120 * 16)
     elif kind == "radio":
         p.drawLine(QPointF(s * .5, s * .45), QPointF(s * .5, s * .9))
         p.drawEllipse(QPointF(s * .5, s * .4), s * .06, s * .06)
@@ -1130,6 +1136,623 @@ class ShareDialog(QDialog):
         self.app.show_toast(msg)
 
 
+# ----------------------------------------------------------------- repeater remote admin
+# MeshCore repeater/room-server CLI settings: key -> (label, kind, hint). kind: text, num, onoff, choice:a|b
+RPT_SETTINGS = [
+    ("Identity", [
+        ("name", "Name", "text", ""),
+        ("lat", "Latitude", "num", "Shown in its adverts"),
+        ("lon", "Longitude", "num", ""),
+        ("owner.info", "Owner info", "text", "Contact details for other operators. | starts a new line"),
+    ]),
+    ("Repeating", [
+        ("repeat", "Repeat packets", "onoff", "Off turns it into a listen-only node"),
+        ("flood.max", "Max flood hops", "num", "Floods that already took more hops are not repeated (up to 64)"),
+        ("advert.interval", "Nearby advert every (min)", "num", "Zero-hop advert. 0 turns it off, otherwise 60-240"),
+        ("flood.advert.interval", "Mesh advert every (hours)", "num", "Flood advert. 0 turns it off, otherwise 3-168"),
+        ("loop.detect", "Loop detection", "choice:off|minimal|moderate|strict", "Newer firmware only"),
+    ]),
+    ("Timing", [
+        ("txdelay", "Flood TX delay factor", "num", "Random wait before repeating a flood (0-2)"),
+        ("direct.txdelay", "Direct TX delay factor", "num", "Same for direct-routed packets (0-2)"),
+        ("rxdelay", "RX delay base", "num", "Favours stronger signals when several copies arrive. 0 is off"),
+        ("af", "Airtime factor", "num", "Duty-cycle budget. 0 means no limit"),
+        ("multi.acks", "Extra ACKs", "num", "0 or 1"),
+    ]),
+    ("Access", [
+        ("guest.password", "Guest password", "text", "Lets people read status. Empty means no guest login"),
+        ("allow.read.only", "Allow read-only logins", "onoff", "Lets anyone log in without a password and read"),
+    ]),
+]
+RPT_RADIO_KEYS = ("radio", "tx")
+RPT_BWS = ["7.8", "10.4", "15.6", "20.8", "31.25", "41.7", "62.5", "125", "250", "500"]
+
+
+def _cli_value(reply: Optional[str]) -> Optional[str]:
+    """'> 62.5' -> '62.5'. None for no reply or an error/unknown setting."""
+    if reply is None:
+        return None
+    r = reply.strip()
+    if r.startswith(">"):
+        return r[1:].strip()
+    return None
+
+
+class RepeaterPage(QWidget):
+    """Log in to your own repeaters and room servers and change their settings over the mesh."""
+
+    def __init__(self, app: "MainWindow") -> None:
+        super().__init__()
+        self.app = app
+        self.selected: Optional[str] = None
+        self.state: dict[str, dict] = {}
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        left = QWidget()
+        left.setObjectName("listpane")
+        left.setFixedWidth(340)
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(14, 14, 14, 0)
+        ll.setSpacing(10)
+        ll.addWidget(label("Manage", "title"))
+        ll.addWidget(label("Repeaters and room servers you can log in to as admin.", "sub", wrap=True))
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search repeaters")
+        self.search.textChanged.connect(self.refresh_list)
+        ll.addWidget(self.search)
+        self.list = QListWidget()
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.list.currentItemChanged.connect(self._picked)
+        ll.addWidget(self.list, 1)
+        lay.addWidget(left)
+        self.detail_scroll = QScrollArea()
+        self.detail_scroll.setWidgetResizable(True)
+        self.detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        lay.addWidget(self.detail_scroll, 1)
+        self._empty()
+        app.radio.rpt.connect(self.on_rpt)
+
+    # ---- list
+    def refresh_list(self) -> None:
+        q = self.search.text().strip().lower()
+        saved = self.app.prefs.get("rpt_pw", {})
+        cs = [c for c in self.app.radio.contact_map.values() if c.get("type") in (2, 3)]
+        cs.sort(key=lambda c: (c["public_key"] not in saved and not self.state.get(c["public_key"], {}).get("login"),
+                               -(c.get("last_advert") or 0)))
+        self.list.blockSignals(True)
+        self.list.clear()
+        sel = None
+        for c in cs:
+            name = c.get("adv_name") or c["public_key"][:8]
+            if q and q not in name.lower():
+                continue
+            pk = c["public_key"]
+            st = self.state.get(pk, {})
+            tag = "Admin · " if st.get("admin") else ("Saved · " if pk in saved else "")
+            row = ConvRow(name, f"{tag}{CONTACT_TYPES.get(c.get('type'), 'Node')} · {hops_text(c)}",
+                          ago(c.get("last_advert", 0)), 0, avatar(name, TYPE_COLORS.get(c.get("type"), BLUE)))
+            it = QListWidgetItem()
+            it.setData(Qt.ItemDataRole.UserRole, pk)
+            it.setSizeHint(QSize(300, 66))
+            self.list.addItem(it)
+            self.list.setItemWidget(it, row)
+            if pk == self.selected:
+                sel = self.list.count() - 1
+        if sel is not None:
+            self.list.setCurrentRow(sel)
+        self.list.blockSignals(False)
+
+    def _picked(self, it) -> None:
+        if it:
+            self.selected = it.data(Qt.ItemDataRole.UserRole)
+            self.build()
+
+    # ---- detail
+    def _new_panel(self) -> None:
+        self.detail = QWidget()
+        self.dl = QVBoxLayout(self.detail)
+        self.dl.setContentsMargins(28, 24, 28, 24)
+        self.dl.setSpacing(14)
+        self.detail_scroll.setWidget(self.detail)
+
+    def _empty(self) -> None:
+        self._new_panel()
+        self.dl.addStretch(1)
+        t = label("Pick a repeater to manage it", "sub")
+        t.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.dl.addWidget(t)
+        t = label("It must be in your contacts: send an advert from it, or wait to hear one.", "sub", wrap=True)
+        t.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.dl.addWidget(t)
+        self.dl.addStretch(2)
+
+    def contact(self) -> Optional[dict]:
+        return self.app.radio.contact_map.get(self.selected or "")
+
+    def st(self) -> dict:
+        return self.state.setdefault(self.selected, {"values": {}, "log": []})
+
+    def build(self) -> None:
+        c = self.contact()
+        if not c:
+            self._empty()
+            return
+        st = self.st()
+        self._new_panel()
+        self.fields: dict[str, QWidget] = {}
+        head = QHBoxLayout()
+        name = c.get("adv_name", "")
+        a = QLabel()
+        a.setPixmap(avatar(name, TYPE_COLORS.get(c.get("type"), BLUE), 64))
+        head.addWidget(a)
+        col = QVBoxLayout()
+        col.addWidget(label(name, "title"))
+        col.addWidget(label(f"{CONTACT_TYPES.get(c.get('type'), 'Node')} · {hops_text(c)} · last heard "
+                            f"{ago(c.get('last_advert', 0))} ago", "sub"))
+        head.addLayout(col, 1)
+        self.dl.addLayout(head)
+        self.busy_lbl = label(st.get("busy", ""), "sub")
+        self.busy_lbl.setStyleSheet(f"color:{ORANGE}; font-weight:600;")
+        self.dl.addWidget(self.busy_lbl)
+
+        # login
+        f, fl = card("Admin login")
+        row = QHBoxLayout()
+        self.pw = QLineEdit()
+        self.pw.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pw.setPlaceholderText("Admin password")
+        self.pw.setText(self.app.prefs.get("rpt_pw", {}).get(self.selected, ""))
+        self.pw.returnPressed.connect(self._login)
+        row.addWidget(self.pw, 1)
+        self.remember = QCheckBox("Remember on this uConsole")
+        self.remember.setChecked(self.selected in self.app.prefs.get("rpt_pw", {}))
+        row.addWidget(self.remember)
+        self.login_btn = QPushButton("Log in")
+        self.login_btn.setObjectName("primary")
+        self.login_btn.clicked.connect(self._login)
+        row.addWidget(self.login_btn)
+        fl.addLayout(row)
+        if st.get("login"):
+            fl.addWidget(label("Logged in as admin: you can change settings." if st.get("admin") else
+                               "Logged in, but not as admin: settings can be read, not changed.", "sub"))
+        else:
+            fl.addWidget(label("Log in with the admin password set when the repeater was flashed "
+                               "(MeshCore's default is \"password\"; change it below once you're in). "
+                               "A remembered password is stored unencrypted in ~/.config/mesh-commander.json.",
+                               "sub", wrap=True))
+        self.dl.addWidget(f)
+        self._status_card()
+        if not st.get("login"):
+            self.dl.addStretch(1)
+            return
+        self._actions_card()
+        self._settings_cards()
+        self._neigh_card()
+        self._console_card()
+        self.dl.addStretch(1)
+        self._fill_values()
+
+    def _status_card(self) -> None:
+        f, fl = card("Status")
+        self.status_box = QVBoxLayout()
+        fl.addLayout(self.status_box)
+        row = QHBoxLayout()
+        b = QPushButton("Refresh status")
+        b.clicked.connect(lambda: self._do(self.app.radio.rpt_status))
+        row.addWidget(b)
+        row.addStretch(1)
+        fl.addLayout(row)
+        self.dl.addWidget(f)
+        self._show_status()
+
+    def _show_status(self) -> None:
+        while self.status_box.count():
+            it = self.status_box.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+            elif it.layout():
+                w = QWidget()
+                w.setLayout(it.layout())
+                w.deleteLater()
+        last = self.app.store.last_telemetry(self.selected, "status")
+        if last:
+            w = QWidget()
+            w.setLayout(kv_grid(format_status(last[1])))
+            self.status_box.addWidget(w)
+            self.status_box.addWidget(label(f"Received {ago(last[0])} ago", "sub"))
+        else:
+            self.status_box.addWidget(label("No status yet.", "sub"))
+
+    def _actions_card(self) -> None:
+        f, fl = card("Actions")
+        row = QHBoxLayout()
+        rows = [row]
+        for n, (text, cmds, tip) in enumerate( (("Advert whole mesh", ["advert"], "Flood advert now"),
+                                ("Advert nearby", ["advert.zerohop"], "Zero-hop advert now"),
+                                ("Sync clock", None, "Set its clock to this uConsole's time"),
+                                ("Clear stats", ["clear stats"], "Reset its packet counters"),
+                                ("Firmware version", ["ver"], ""))):
+            if n == 3:
+                row.addStretch(1)
+                row = QHBoxLayout()
+                rows.append(row)
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            if cmds is None:
+                b.clicked.connect(self._sync_clock)
+            else:
+                b.clicked.connect(lambda _=False, cmds=cmds: self._run(cmds))
+            row.addWidget(b)
+        row.addStretch(1)
+        rb = QPushButton("Reboot")
+        rb.setObjectName("danger")
+        rb.clicked.connect(self._reboot)
+        row.addWidget(rb)
+        for r in rows:
+            fl.addLayout(r)
+        self.dl.addWidget(f)
+
+    def _field(self, key: str, kind: str) -> QWidget:
+        if kind == "onoff":
+            w = QComboBox()
+            w.addItems(["", "on", "off"])
+        elif kind.startswith("choice:"):
+            w = QComboBox()
+            w.addItems([""] + kind[7:].split("|"))
+        else:
+            w = QLineEdit()
+            w.setPlaceholderText("not read yet")
+        self.fields[key] = w
+        return w
+
+    @staticmethod
+    def _get_w(w: QWidget) -> str:
+        return w.currentText() if isinstance(w, QComboBox) else w.text().strip()
+
+    @staticmethod
+    def _set_w(w: QWidget, v: Optional[str]) -> None:
+        if isinstance(w, QComboBox):
+            i = w.findText(v or "")
+            w.setCurrentIndex(max(0, i))
+            w.setEnabled(v is not None)
+        else:
+            w.setText(v or "")
+            w.setPlaceholderText("not supported or no reply" if v is None else "")
+
+    def _settings_cards(self) -> None:
+        top = QHBoxLayout()
+        top.addWidget(label("Settings", "title"), 1)
+        rd = QPushButton("Read settings")
+        rd.setToolTip("Asks the repeater for each setting, one at a time over the mesh")
+        rd.clicked.connect(self._read_all)
+        top.addWidget(rd)
+        sv = QPushButton("Save changes")
+        sv.setObjectName("primary")
+        sv.clicked.connect(self._save)
+        top.addWidget(sv)
+        self.dl.addLayout(top)
+        self.dl.addWidget(label("Read first. Save sends only the settings you changed.", "sub"))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(14)
+        cards = list(RPT_SETTINGS)
+        for i, (title, items) in enumerate(cards):
+            f, fl = card(title)
+            g = QGridLayout()
+            g.setHorizontalSpacing(10)
+            g.setVerticalSpacing(6)
+            r = 0
+            for key, text, kind, hint in items:
+                g.addWidget(label(text), r, 0)
+                w = self._field(key, kind)
+                if hint:
+                    w.setToolTip(hint)
+                g.addWidget(w, r, 1)
+                r += 1
+            g.setColumnStretch(1, 1)
+            fl.addLayout(g)
+            fl.addStretch(1)
+            grid.addWidget(f, i // 2, i % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        self.dl.addLayout(grid)
+
+        # radio
+        f, fl = card("Radio (careful)")
+        g = QHBoxLayout()
+        for key, text, w in (("freq", "MHz", QLineEdit()), ("bw", "BW kHz", QComboBox()),
+                             ("sf", "SF", QSpinBox()), ("cr", "CR", QSpinBox()), ("tx", "TX dBm", QSpinBox())):
+            if isinstance(w, QComboBox):
+                w.addItems([""] + RPT_BWS)
+            if isinstance(w, QSpinBox):
+                w.setRange(*{"sf": (5, 12), "cr": (5, 8), "tx": (-9, 30)}[key])
+                w.setSpecialValueText(" ")
+                w.setMinimum(w.minimum() - 1)
+                w.setValue(w.minimum())
+            self.fields[key] = w
+            if key == "tx":
+                g.addStretch(1)
+                fl.addLayout(g)
+                g = QHBoxLayout()
+                g.addWidget(label(text))
+            if key != "tx":
+                g.addWidget(label(text))
+            g.addWidget(w, 1 if key == "freq" else 0)
+        g.addStretch(1)
+        b = QPushButton("Apply radio")
+        b.clicked.connect(self._save_radio)
+        g.addWidget(b)
+        fl.addLayout(g)
+        fl.addWidget(label("Changing frequency, bandwidth, SF or CR moves the repeater off your mesh until it "
+                           "reboots, and then you can only reach it on the new settings. TX power applies at once.",
+                           "sub", wrap=True))
+        self.dl.addWidget(f)
+
+        # admin password
+        f, fl = card("Change admin password")
+        row = QHBoxLayout()
+        self.newpw = QLineEdit()
+        self.newpw.setEchoMode(QLineEdit.EchoMode.Password)
+        self.newpw.setPlaceholderText("New admin password (up to 15 characters)")
+        self.newpw.setMaxLength(15)
+        row.addWidget(self.newpw, 1)
+        b = QPushButton("Change password")
+        b.clicked.connect(self._change_pw)
+        row.addWidget(b)
+        fl.addLayout(row)
+        self.dl.addWidget(f)
+
+    def _neigh_card(self) -> None:
+        f, fl = card("Neighbours (repeaters it hears directly)")
+        self.neigh_box = QVBoxLayout()
+        fl.addLayout(self.neigh_box)
+        row = QHBoxLayout()
+        b = QPushButton("Get neighbours")
+        b.clicked.connect(lambda: self._do(self.app.radio.rpt_neighbours))
+        row.addWidget(b)
+        row.addStretch(1)
+        fl.addLayout(row)
+        self.dl.addWidget(f)
+        self._show_neigh()
+
+    def _show_neigh(self) -> None:
+        while self.neigh_box.count():
+            it = self.neigh_box.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        res = self.st().get("neigh")
+        if res is None:
+            self.neigh_box.addWidget(label("Not asked yet.", "sub"))
+            return
+        if not res.get("neighbours"):
+            self.neigh_box.addWidget(label("It hasn't heard any other repeater directly.", "sub"))
+            return
+        rows = []
+        for n in sorted(res["neighbours"], key=lambda n: n.get("secs_ago", 1e9)):
+            c = self.app.radio.contact_by_prefix(n.get("pubkey", ""))
+            nm = c.get("adv_name") if c else n.get("pubkey", "")[:8]
+            rows.append((nm, f"SNR {n.get('snr', 0):.1f} dB · heard {ago(time.time() - n.get('secs_ago', 0))} ago"))
+        w = QWidget()
+        w.setLayout(kv_grid(rows))
+        self.neigh_box.addWidget(w)
+
+    def _console_card(self) -> None:
+        f, fl = card("Command line")
+        self.out = QLabel()
+        self.out.setWordWrap(True)
+        self.out.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.out.setStyleSheet("font-family: monospace; font-size: 13px;")
+        self.out.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        fl.addWidget(self.out)
+        row = QHBoxLayout()
+        self.cmd = QLineEdit()
+        self.cmd.setPlaceholderText("Any MeshCore repeater command, e.g. get radio, neighbors, log, set af 1")
+        self.cmd.returnPressed.connect(self._send_cmd)
+        row.addWidget(self.cmd, 1)
+        b = QPushButton("Send")
+        b.clicked.connect(self._send_cmd)
+        row.addWidget(b)
+        fl.addLayout(row)
+        self.dl.addWidget(f)
+        self._show_log()
+
+    def _show_log(self) -> None:
+        if hasattr(self, "out"):
+            try:
+                log = self.st()["log"][-14:]
+                self.out.setText("\n".join(log) if log else "Replies to actions and commands appear here.")
+            except RuntimeError:
+                pass
+
+    # ---- actions
+    def _do(self, fn, *args) -> None:
+        c = self.contact()
+        if c and self.app.connected:
+            self.app.radio.call(fn, c, *args)
+        elif not self.app.connected:
+            self.app.show_toast("Not connected to the radio")
+
+    def _login(self) -> None:
+        pw = self.pw.text()
+        saved = dict(self.app.prefs.get("rpt_pw", {}))
+        if self.remember.isChecked():
+            saved[self.selected] = pw
+        else:
+            saved.pop(self.selected, None)
+        self.app.set_pref("rpt_pw", saved)
+        self._do(self.app.radio.rpt_login, pw)
+
+    def _run(self, cmds: list) -> None:
+        self._do(self.app.radio.rpt_run, cmds)
+
+    def _sync_clock(self) -> None:
+        self._run(["clock sync"])
+
+    def _reboot(self) -> None:
+        if QMessageBox.question(self, "Reboot repeater",
+                                f"Reboot {self.contact().get('adv_name', 'the repeater')}? It stops repeating "
+                                "for a few seconds, and you'll need to log in again.") == QMessageBox.StandardButton.Yes:
+            self._run(["reboot"])
+            self.st()["login"] = False
+
+    def _read_all(self) -> None:
+        keys = [k for _t, items in RPT_SETTINGS for k, *_ in items] + list(RPT_RADIO_KEYS)
+        self._do(self.app.radio.rpt_get, keys)
+
+    def _fill_values(self) -> None:
+        v = self.st()["values"]
+        for key, w in getattr(self, "fields", {}).items():
+            if key in ("freq", "bw", "sf", "cr"):
+                parts = (v.get("radio") or "").split(",")
+                if len(parts) == 4:
+                    val = dict(zip(("freq", "bw", "sf", "cr"), parts))[key]
+                    if isinstance(w, QSpinBox):
+                        w.setValue(int(float(val)))
+                    elif isinstance(w, QComboBox):
+                        b = str(float(val)).rstrip("0").rstrip(".")
+                        if w.findText(b) < 0:
+                            w.addItem(b)
+                        w.setCurrentIndex(w.findText(b))
+                    else:
+                        w.setText(val)
+                continue
+            if key == "tx":
+                if v.get("tx") not in (None, ""):
+                    try:
+                        w.setValue(int(float(v["tx"])))
+                    except ValueError:
+                        pass
+                continue
+            if key in v:
+                self._set_w(w, v[key])
+
+    def _save(self) -> None:
+        v = self.st()["values"]
+        if not v:
+            self.app.show_toast("Read the settings first")
+            return
+        cmds = []
+        for _t, items in RPT_SETTINGS:
+            for key, _text, _kind, _hint in items:
+                w = self.fields[key]
+                new = self._get_w(w)
+                if key in v and v[key] is not None and new != v[key] and new != "":
+                    cmds.append(f"set {key} {new}")
+                elif key == "guest.password" and v.get(key) not in (None,) and new == "" and v[key] != "":
+                    cmds.append("set guest.password ")
+        if not cmds:
+            self.app.show_toast("Nothing changed")
+            return
+        self.st()["pending_set"] = True
+        self._run(cmds)
+
+    def _save_radio(self) -> None:
+        v = self.st()["values"]
+        f = self.fields
+        cmds = []
+        if f["tx"].value() >= f["tx"].minimum() + 1 and str(f["tx"].value()) != (v.get("tx") or ""):
+            cmds.append(f"set tx {f['tx'].value()}")
+        radio = f"{f['freq'].text().strip()},{f['bw'].currentText()},{f['sf'].value()},{f['cr'].value()}"
+        old = v.get("radio") or ""
+        try:
+            changed = [float(x) for x in radio.split(",")] != [float(x) for x in old.split(",")]
+        except ValueError:
+            changed = False
+        if changed:
+            if QMessageBox.warning(self, "Change repeater radio",
+                                   f"Set the radio to {radio.replace(',', ', ')}?\n\nAfter its next reboot it will "
+                                   "only talk to nodes on those settings, including this uConsole. Make sure that's "
+                                   "what your mesh uses and that it's legal where the repeater is.",
+                                   QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel) \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            cmds.append(f"set radio {radio}")
+        if not cmds:
+            self.app.show_toast("Read the settings first, or nothing changed")
+            return
+        self.st()["pending_set"] = True
+        self._run(cmds)
+
+    def _change_pw(self) -> None:
+        pw = self.newpw.text()
+        if not pw:
+            return
+        if QMessageBox.question(self, "Change admin password",
+                                "Change the admin password? You'll need the new one to log in "
+                                "from now on.") != QMessageBox.StandardButton.Yes:
+            return
+        self._run([f"password {pw}"])
+        if self.remember.isChecked():
+            saved = dict(self.app.prefs.get("rpt_pw", {}))
+            saved[self.selected] = pw
+            self.app.set_pref("rpt_pw", saved)
+        self.newpw.clear()
+
+    def _send_cmd(self) -> None:
+        t = self.cmd.text().strip()
+        if t:
+            self.cmd.clear()
+            self._run([t])
+
+    # ---- radio events
+    def on_rpt(self, pk: str, kind: str, data) -> None:
+        st = self.state.setdefault(pk, {"values": {}, "log": []})
+        here = pk == self.selected
+        if kind == "busy":
+            st["busy"] = data
+            if here and hasattr(self, "busy_lbl"):
+                try:
+                    self.busy_lbl.setText(data)
+                except RuntimeError:
+                    pass
+        elif kind == "login":
+            st["login"] = data["ok"]
+            st["admin"] = data.get("admin", False)
+            name = self.app.radio.contact_map.get(pk, {}).get("adv_name", "")
+            self.app.show_toast(f"Logged in to {name}" if data["ok"] else "Login failed or no reply")
+            if data["ok"]:
+                self.app.radio.call(self.app.radio.rpt_status, self.app.radio.contact_map[pk])
+            self.refresh_list()
+            if here:
+                self.build()
+        elif kind == "status":
+            if data is None and here:
+                self.app.show_toast("No status reply")
+            if here and hasattr(self, "status_box"):
+                try:
+                    self._show_status()
+                except RuntimeError:
+                    pass
+        elif kind == "neighbours":
+            st["neigh"] = data
+            if data is None:
+                self.app.show_toast("No reply to the neighbours request")
+            if here:
+                try:
+                    self._show_neigh()
+                except RuntimeError:
+                    pass
+        elif kind == "value":
+            key, reply = data
+            st["values"][key] = _cli_value(reply)
+        elif kind == "values_done":
+            if here:
+                self._fill_values()
+            got = sum(1 for x in st["values"].values() if x is not None)
+            self.app.show_toast(f"Read {got} settings" if got else "No replies: log in again or move closer")
+        elif kind == "reply":
+            cmd, reply = data
+            st["log"].append(f"> {cmd}\n  {reply if reply is not None else '(no reply)'}")
+            if here:
+                self._show_log()
+        elif kind == "run_done":
+            if st.pop("pending_set", False):
+                self.app.show_toast("Done. Reading settings back…")
+                if here:
+                    self._read_all()
+
+
 class RadioPage(QScrollArea):
     def __init__(self, app: "MainWindow") -> None:
         super().__init__()
@@ -1470,7 +2093,7 @@ class MainWindow(QMainWindow):
         sl.setSpacing(6)
         self.nav = QButtonGroup(self)
         self.nav_btns = []
-        for i, (kind, text) in enumerate((("chats", "Chats"), ("contacts", "Contacts"), ("map", "Map"), ("radio", "Radio"))):
+        for i, (kind, text) in enumerate((("chats", "Chats"), ("contacts", "Contacts"), ("map", "Map"), ("manage", "Manage"), ("radio", "Radio"))):
             b = QToolButton()
             b.setObjectName("nav")
             b.setText(text)
@@ -1498,8 +2121,9 @@ class MainWindow(QMainWindow):
         self.chats = ChatsPage(self)
         self.contacts = ContactsPage(self)
         self.mapp = MapPage(self)
+        self.rptp = RepeaterPage(self)
         self.radiop = RadioPage(self)
-        for p in (self.chats, self.contacts, self.mapp, self.radiop):
+        for p in (self.chats, self.contacts, self.mapp, self.rptp, self.radiop):
             self.pages.addWidget(p)
         lay.addWidget(self.pages, 1)
         self.nav.idClicked.connect(self.go)
@@ -1511,7 +2135,7 @@ class MainWindow(QMainWindow):
         self.toast.hide()
         self.toast_timer = QTimer(self, singleShot=True, timeout=self.toast.hide)
 
-        for i in range(4):
+        for i in range(5):
             QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self, activated=lambda i=i: self.go(i))
         QShortcut(QKeySequence("F11"), self, activated=self.toggle_fullscreen)
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
@@ -1549,6 +2173,8 @@ class MainWindow(QMainWindow):
             self.mapp.refresh()
             self.mapp.map.setFocus()
         if i == 3:
+            self.rptp.refresh_list()
+        if i == 4:
             self.radio.call(self.radio.refresh_stats)
 
     def _paint_nav(self) -> None:
@@ -1697,6 +2323,8 @@ class MainWindow(QMainWindow):
         self.chats.refresh_list()
         if self.pages.currentIndex() == 2:
             self.mapp.refresh()
+        if self.pages.currentIndex() == 3:
+            self.rptp.refresh_list()
 
     def on_channels(self, chans: list) -> None:
         self.radiop.set_channels(chans)
