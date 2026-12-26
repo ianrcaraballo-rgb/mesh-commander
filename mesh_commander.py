@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import (QAction, QBrush, QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPainter,
+from PyQt6.QtGui import (QPalette, QAction, QBrush, QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPainter,
                          QPainterPath, QPen, QPixmap, QShortcut)
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
                              QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
@@ -91,7 +91,33 @@ QSplitter::handle {{ background: {SEP}; width: 1px; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; }}
 QScrollBar::handle:vertical {{ background: #48484a; border-radius: 4px; min-height: 30px; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+QDialog, QMessageBox, QInputDialog {{ background: {PANEL}; }}
+QMessageBox QLabel {{ color: {TEXT}; }}
+QComboBox QAbstractItemView {{ background: {PANEL2}; color: {TEXT}; border: 1px solid {SEP};
+  selection-background-color: {BLUE}; selection-color: {TEXT}; outline: none; padding: 4px; }}
+QComboBox QAbstractItemView::item {{ min-height: 30px; padding: 0 8px; }}
+QMenu {{ background: {PANEL2}; border: 1px solid {SEP}; padding: 4px; }}
+QMenu::item {{ padding: 6px 18px; border-radius: 6px; }}
+QMenu::item:selected {{ background: {BLUE}; }}
+QToolTip {{ background: {PANEL2}; color: {TEXT}; border: 1px solid {SEP}; padding: 6px; }}
+QCheckBox::indicator {{ width: 18px; height: 18px; }}
 """
+
+
+def dark_palette() -> QPalette:
+    """Dark palette so native pop-ups (message boxes, menus, combo lists) match the stylesheet."""
+    pal = QPalette()
+    for role, col in ((QPalette.ColorRole.Window, PANEL), (QPalette.ColorRole.WindowText, TEXT),
+                      (QPalette.ColorRole.Base, PANEL2), (QPalette.ColorRole.AlternateBase, PANEL),
+                      (QPalette.ColorRole.Text, TEXT), (QPalette.ColorRole.Button, PANEL2),
+                      (QPalette.ColorRole.ButtonText, TEXT), (QPalette.ColorRole.ToolTipBase, PANEL2),
+                      (QPalette.ColorRole.ToolTipText, TEXT), (QPalette.ColorRole.Highlight, BLUE),
+                      (QPalette.ColorRole.HighlightedText, TEXT), (QPalette.ColorRole.PlaceholderText, SUB),
+                      (QPalette.ColorRole.Link, BLUE)):
+        pal.setColor(role, QColor(col))
+    for role in (QPalette.ColorRole.WindowText, QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText):
+        pal.setColor(QPalette.ColorGroup.Disabled, role, QColor(SUB))
+    return pal
 
 
 # --------------------------------------------------------------------------- helpers
@@ -2524,6 +2550,8 @@ def main() -> int:
     icon = Path(__file__).resolve().parent / "icon.png"
     if icon.exists():
         app.setWindowIcon(QIcon(str(icon)))
+    app.setStyle("Fusion")
+    app.setPalette(dark_palette())
     app.setStyleSheet(STYLE)
     w = MainWindow()
     if "--windowed" not in sys.argv:
