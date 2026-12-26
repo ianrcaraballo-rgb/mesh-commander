@@ -1165,6 +1165,12 @@ RPT_SETTINGS = [
     ]),
 ]
 RPT_RADIO_KEYS = ("radio", "tx")
+# MeshCore app presets: name, MHz, kHz, SF, CR
+LORA_PRESETS = [
+    ("USA/Canada (recommended)", 910.525, 62.5, 7, 5),
+    ("EU/UK narrow", 869.618, 62.5, 8, 8),
+    ("EU/UK long range", 869.525, 250.0, 11, 5),
+]
 RPT_BWS = ["7.8", "10.4", "15.6", "20.8", "31.25", "41.7", "62.5", "125", "250", "500"]
 
 
@@ -1867,6 +1873,38 @@ class RadioPage(QScrollArea):
         self.params = label("", wrap=True)
         fl.addWidget(self.params)
         row = QHBoxLayout()
+        row.addWidget(label("Preset"))
+        self.preset = QComboBox()
+        self.preset.addItems([p[0] for p in LORA_PRESETS] + ["Custom"])
+        self.preset.activated.connect(self._preset_picked)
+        row.addWidget(self.preset, 1)
+        fl.addLayout(row)
+        row = QHBoxLayout()
+        self.r_freq = QDoubleSpinBox()
+        self.r_freq.setDecimals(3)
+        self.r_freq.setRange(150.0, 960.0)
+        self.r_freq.setSuffix(" MHz")
+        self.r_freq.setSingleStep(0.025)
+        row.addWidget(self.r_freq, 1)
+        self.r_bw = QComboBox()
+        self.r_bw.addItems([f"{b} kHz" for b in RPT_BWS])
+        row.addWidget(self.r_bw)
+        row.addWidget(label("SF"))
+        self.r_sf = QSpinBox()
+        self.r_sf.setRange(5, 12)
+        row.addWidget(self.r_sf)
+        row.addWidget(label("CR"))
+        self.r_cr = QSpinBox()
+        self.r_cr.setRange(5, 8)
+        row.addWidget(self.r_cr)
+        for w in (self.r_freq, self.r_sf, self.r_cr):
+            w.valueChanged.connect(self._radio_edited)
+        self.r_bw.currentIndexChanged.connect(self._radio_edited)
+        b = QPushButton("Apply")
+        b.clicked.connect(self._apply_radio)
+        row.addWidget(b)
+        fl.addLayout(row)
+        row = QHBoxLayout()
         row.addWidget(label("TX power"))
         self.tx = QSpinBox()
         self.tx.setRange(1, 22)
@@ -1877,8 +1915,8 @@ class RadioPage(QScrollArea):
         row.addWidget(b)
         row.addStretch(1)
         fl.addLayout(row)
-        fl.addWidget(label("Frequency, bandwidth, SF and CR are set in /etc/raspberrypimc/companion.env "
-                           "(US preset). Everyone on your mesh must match them.", "sub", wrap=True))
+        fl.addWidget(label("Everyone on your mesh must use the same frequency, bandwidth, SF and CR. "
+                           "Changes are saved on the radio and kept after a restart.", "sub", wrap=True))
         fl.addStretch(1)
         grid.addWidget(f, 1, 1)
 
@@ -1968,8 +2006,59 @@ class RadioPage(QScrollArea):
             if not cb.hasFocus():
                 cb.setCurrentIndex(max(0, min(2, int(me.get(f"telemetry_mode_{key}") or 0))))
         self.params.setText(
-            f"<b>{me.get('radio_freq', 0):.3f} MHz</b> · BW {me.get('radio_bw', 0):g} kHz · "
+            f"Now: <b>{me.get('radio_freq', 0):.3f} MHz</b> · BW {me.get('radio_bw', 0):g} kHz · "
             f"SF {me.get('radio_sf', '')} · CR {me.get('radio_cr', '')}")
+        if not any(w.hasFocus() for w in (self.r_freq, self.r_bw, self.r_sf, self.r_cr, self.preset)):
+            self._show_radio(me.get("radio_freq") or 0, me.get("radio_bw") or 0,
+                             me.get("radio_sf") or 7, me.get("radio_cr") or 5)
+
+    def _show_radio(self, freq: float, bw: float, sf: int, cr: int) -> None:
+        for w in (self.r_freq, self.r_bw, self.r_sf, self.r_cr):
+            w.blockSignals(True)
+        self.r_freq.setValue(freq)
+        b = f"{float(bw):g} kHz"
+        if self.r_bw.findText(b) < 0:
+            self.r_bw.addItem(b)
+        self.r_bw.setCurrentIndex(self.r_bw.findText(b))
+        self.r_sf.setValue(int(sf))
+        self.r_cr.setValue(int(cr))
+        for w in (self.r_freq, self.r_bw, self.r_sf, self.r_cr):
+            w.blockSignals(False)
+        self._radio_edited()
+
+    def _radio_values(self) -> tuple:
+        return (round(self.r_freq.value(), 3), float(self.r_bw.currentText().split()[0]),
+                self.r_sf.value(), self.r_cr.value())
+
+    def _radio_edited(self, *_a) -> None:
+        cur = self._radio_values()
+        for i, p in enumerate(LORA_PRESETS):
+            if (p[1], p[2], p[3], p[4]) == cur:
+                self.preset.setCurrentIndex(i)
+                return
+        self.preset.setCurrentIndex(len(LORA_PRESETS))
+
+    def _preset_picked(self, i: int) -> None:
+        if i < len(LORA_PRESETS):
+            _n, f, b, sf, cr = LORA_PRESETS[i]
+            self._show_radio(f, b, sf, cr)
+
+    def _apply_radio(self) -> None:
+        f, b, sf, cr = self._radio_values()
+        me = self.app.radio.me
+        if (f, b, sf, cr) == (round(me.get("radio_freq") or 0, 3), float(me.get("radio_bw") or 0),
+                              me.get("radio_sf"), me.get("radio_cr")):
+            self.app.show_toast("Already using these settings")
+            return
+        warn = ""
+        if not 902.0 <= f <= 928.0:
+            warn = "\n\nThat is outside the US 902-928 MHz band. Use it only where it's legal."
+        if QMessageBox.question(self, "Change LoRa settings",
+                                f"Switch this uConsole to {f:.3f} MHz, {b:g} kHz, SF {sf}, CR {cr}?\n\n"
+                                "You'll only hear and reach nodes that use exactly the same settings." + warn) \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.app.radio.call(self.app.radio.set_radio_params, f, b, sf, cr)
 
     def set_device(self, d: dict) -> None:
         self.fw.setText(f"Firmware {d.get('ver', '?')} · {d.get('model', '').strip()}".strip(" ·"))

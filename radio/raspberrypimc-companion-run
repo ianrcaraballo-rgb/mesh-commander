@@ -7,6 +7,15 @@ ENV_FILE=/etc/raspberrypimc/companion.env
 set -a; source "$ENV_FILE"; set +a
 export MESHCORE_DATA_DIR="${RPI_DATA_DIR:-/var/lib/raspberrypimc/userdata}"
 mkdir -p "$MESHCORE_DATA_DIR"
+# companion.env's radio values seed the first start only. After that the radio keeps what
+# the app sets (Mesh Commander's Radio tab). UCONSOLE_FORCE_ENV_RADIO=1 forces the env values.
+if [[ -s "$MESHCORE_DATA_DIR/new_prefs" && "${UCONSOLE_FORCE_ENV_RADIO:-0}" != 1 ]]; then
+  unset RPI_FREQ_HZ RPI_BW_HZ RPI_SF RPI_CR RPI_TX_DBM
+  # The program also reads companion.env itself, so hand it a copy without the radio lines.
+  RUNTIME_ENV=/run/raspberrypimc-companion.env
+  grep -v -E '^[[:space:]]*RPI_(FREQ_HZ|BW_HZ|SF|CR|TX_DBM)=' "$ENV_FILE" > "$RUNTIME_ENV"
+  export RPI_CONFIG_FILE="$RUNTIME_ENV"
+fi
 # HackerGadgets AIO V2: the LoRa module's power rail is switched by GPIO16.
 if [[ -n "${UCONSOLE_LORA_POWER_GPIO:-}" ]] && command -v pinctrl >/dev/null; then
   pinctrl set "$UCONSOLE_LORA_POWER_GPIO" op dh

@@ -442,6 +442,14 @@ class Radio(QObject):
         await self.mc.commands.send_appstart()
         self.toast.emit("Location saved (shared in your next advert)")
 
+    async def set_radio_params(self, freq: float, bw: float, sf: int, cr: int) -> None:
+        r = await self.mc.commands.set_radio(freq, bw, sf, cr)
+        if r is None or r.type == EventType.ERROR:
+            self.toast.emit("The radio refused those settings")
+            return
+        await self.mc.commands.send_appstart()
+        self.toast.emit(f"Radio now on {freq:.3f} MHz, {bw:g} kHz, SF {sf}, CR {cr}")
+
     async def follow_gps(self, min_move_m: float = 100.0) -> None:
         """Keep the node's saved location (used in adverts and telemetry) near the gpsd fix."""
         if not self.mc:

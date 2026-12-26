@@ -46,7 +46,8 @@ Then open **Mesh Commander** from the menu, set your node name on the Radio tab 
 
 - Only one app can be connected to the radio at a time.
 - The companion port (TCP 5000) has no password and can be reached from your network. Use it on networks you trust.
-- Radio settings (frequency, bandwidth, SF, CR) live in `/etc/raspberrypimc/companion.env`. Everyone on your
+- Radio settings (frequency, bandwidth, SF, CR, TX power) are set on the Radio tab and kept on the radio;
+  `/etc/raspberrypimc/companion.env` only seeds the first start. Everyone on your
   mesh must match. Make sure your settings are legal where you are.
 - History: `~/.local/share/mesh-commander/`, map tiles: `~/.cache/mesh-commander/tiles`.
 - Telemetry: "Selected contacts" means the ticks on each contact's page, not favourites (that's how MeshCore works).
