@@ -1,0 +1,51 @@
+diff --git a/host/rpi_native_cli/include/CayenneLPP.h b/host/rpi_native_cli/include/CayenneLPP.h
+index 3c0e180..e6a6ed7 100644
+--- a/host/rpi_native_cli/include/CayenneLPP.h
++++ b/host/rpi_native_cli/include/CayenneLPP.h
+@@ -21,6 +21,14 @@ class CayenneLPP {
+     buf[len_++] = static_cast<uint8_t>(value & 0xFF);
+   }
+ 
++  void writeUInt16(uint8_t channel, uint8_t type, uint16_t value) {
++    if (len_ + 4 > max_) return;
++    buf[len_++] = channel;
++    buf[len_++] = type;
++    buf[len_++] = static_cast<uint8_t>((value >> 8) & 0xFF);
++    buf[len_++] = static_cast<uint8_t>(value & 0xFF);
++  }
++
+   void writeUInt8(uint8_t channel, uint8_t type, uint8_t value) {
+     if (len_ + 3 > max_) return;
+     buf[len_++] = channel;
+@@ -41,7 +49,9 @@ public:
+   void reset() { len_ = 0; }
+ 
+   void addVoltage(uint8_t channel, float value) {
+-    writeInt16(channel, 0x02, static_cast<int16_t>(value * 1000.0f));
++    // uConsole patch: LPP voltage is type 0x74 (116) in 0.01 V steps, as other MeshCore
++    // nodes and apps expect. Was type 0x02 (analog input) x1000, which apps showed as e.g. 39.12.
++    writeUInt16(channel, 0x74, static_cast<uint16_t>(value * 100.0f + 0.5f));
+   }
+ 
+   void addTemperature(uint8_t channel, float value) {
+diff --git a/host/rpi_native_cli/include/helpers/SensorManager.h b/host/rpi_native_cli/include/helpers/SensorManager.h
+index 177c9b6..5e31195 100644
+--- a/host/rpi_native_cli/include/helpers/SensorManager.h
++++ b/host/rpi_native_cli/include/helpers/SensorManager.h
+@@ -22,7 +22,15 @@ public:
+   virtual bool begin() { return false; }
+   virtual void loop() {}
+ 
+-  virtual bool querySensors(uint8_t, CayenneLPP&) { return false; }
++  // uConsole patch: no GPS driver on Linux, so report the node's saved location
++  // (set from the app, e.g. from gpsd) when the requester may see location.
++  virtual bool querySensors(uint8_t permissions, CayenneLPP& telemetry) {
++    if ((permissions & TELEM_PERM_LOCATION) && (node_lat != 0.0 || node_lon != 0.0)) {
++      telemetry.addGPS(TELEM_CHANNEL_SELF, node_lat, node_lon, node_altitude);
++      return true;
++    }
++    return false;
++  }
+ 
+   virtual int getNumSettings() const { return 0; }
+   virtual const char* getSettingName(int) const { return nullptr; }
