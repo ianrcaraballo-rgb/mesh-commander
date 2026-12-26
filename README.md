@@ -6,7 +6,7 @@ uConsole's internal LoRa radio (the SX1262 on the HackerGadgets AIO V2 board) ru
 as a MeshCore companion on Linux, so no phone and no extra radio are needed.
 
 - **Chats**: channels and direct messages side by side with the conversation, with delivery status, hops and SNR.
-- **Contacts**: people, repeaters, rooms and favourites; route, location, telemetry, repeater status and login,
+- **Contacts**: people, repeaters, rooms and favourites; route, location, ping with signal strength (SNR both ways for repeaters), telemetry, repeater status and login,
   and per-contact telemetry permissions.
 - **Map**: OpenStreetMap with every located node; tiles you've viewed stay available offline.
   Gamepad: A zooms in, B zooms out, D-pad pans.

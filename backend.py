@@ -140,6 +140,7 @@ class Radio(QObject):
     stats = pyqtSignal(dict)
     toast = pyqtSignal(str)
     telemetry = pyqtSignal(str, object)
+    ping_result = pyqtSignal(str, object)   # public key, result dict or None
     contact_link = pyqtSignal(str)
     rpt = pyqtSignal(str, str, object)   # repeater public key, kind, data (remote admin)      # pubkey ('self' for this node), list of LPP readings or None
     node_status = pyqtSignal(str, object)    # pubkey, status dict or None
@@ -584,6 +585,72 @@ class Radio(QObject):
         finally:
             self.rpt.emit(pk, "busy", "")
         self.rpt.emit(pk, "neighbours", res)
+
+    # ---- ping / signal check
+    async def ping(self, contact: dict) -> None:
+        """Repeaters and rooms: a trace there and back (SNR both ways). Others: a telemetry
+        request, timing the reply and reading its signal from the radio's receive log."""
+        pk = contact["public_key"]
+        self.busy.emit(pk, True)
+        try:
+            res = await (self._ping_trace(contact) if contact.get("type") in (2, 3) else self._ping_req(contact))
+        except Exception:
+            res = None
+        finally:
+            self.busy.emit(pk, False)
+        if res is not None:
+            res["ts"] = int(time.time())
+            self.store.add_telemetry(pk, "ping", res)
+        self.ping_result.emit(pk, res)
+
+    async def _ping_trace(self, contact: dict) -> Optional[dict]:
+        hl = int(contact.get("out_path_hash_len") or 1)
+        out = contact.get("out_path") or ""
+        n = contact.get("out_path_len", -1)
+        hops = [out[i:i + 2 * hl] for i in range(0, len(out), 2 * hl)] if n not in (None, -1, 255) else []
+        target = contact["public_key"][:2 * hl]
+        path = hops + [target] + hops[::-1]
+        t0 = time.monotonic()
+        r = await self.mc.commands.send_trace(path=",".join(path))
+        if r is None or r.type == EventType.ERROR:
+            return None
+        wait = max(10.0, (r.payload.get("suggested_timeout") or 0) / 1000 * 1.5)
+        ev = await self.mc.dispatcher.wait_for_event(EventType.TRACE_DATA, attribute_filters={"tag": int.from_bytes(r.payload["expected_ack"], "little")},
+                                                    timeout=wait)
+        if ev is None:
+            return {"kind": "trace", "ok": False, "routed": bool(hops)}
+        nodes = ev.payload.get("path") or []
+        names = []
+        for h in path:
+            c = self.contact_by_prefix(h)
+            names.append(c.get("adv_name", h) if c else h)
+        legs = []   # (from, to, snr) for each transmission we know the SNR of
+        senders = ["You"] + names
+        for i, node in enumerate(nodes):
+            to = names[i] if i < len(names) else "You"
+            legs.append({"from": senders[i], "to": to, "snr": node.get("snr")})
+        return {"kind": "trace", "ok": True, "rtt": round(time.monotonic() - t0, 1), "legs": legs,
+                "routed": bool(hops)}
+
+    async def _ping_req(self, contact: dict) -> Optional[dict]:
+        heard = []
+        sub = self.mc.subscribe(EventType.RX_LOG_DATA, lambda ev: heard.append((time.monotonic(), ev.payload)))
+        t0 = time.monotonic()
+        try:
+            r = await self.mc.commands.req_telemetry_sync(contact, min_timeout=10)
+        finally:
+            self.mc.unsubscribe(sub)
+        if r is None:
+            return {"kind": "reply", "ok": False}
+        t1 = time.monotonic()
+        snr = rssi = None
+        for ts, p in reversed(heard):           # the reply is the last packet heard before it was decoded
+            if ts <= t1 + 0.5 and p.get("payload_typename") == "RESPONSE":
+                snr, rssi = p.get("snr"), p.get("rssi")
+                break
+        if r:
+            self.store.add_telemetry(contact["public_key"], "lpp", r)
+        return {"kind": "reply", "ok": True, "rtt": round(t1 - t0, 1), "snr": snr, "rssi": rssi}
 
     async def export_self(self) -> None:
         r = await self.mc.commands.export_contact()

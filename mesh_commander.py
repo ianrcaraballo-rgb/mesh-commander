@@ -243,6 +243,20 @@ def telemetry_loc(store, pk: str):
     return None
 
 
+def when(ts: int) -> str:
+    a = ago(ts)
+    return "just now" if a == "now" else f"{a} ago"
+
+
+def snr_text(snr) -> str:
+    """SNR in dB with a plain-words rating for LoRa."""
+    if snr is None:
+        return "?"
+    word = ("excellent" if snr >= 5 else "good" if snr >= 0 else "fair" if snr >= -7 else
+            "weak" if snr >= -13 else "very weak")
+    return f"SNR {snr:+.1f} dB ({word})"
+
+
 def hops_text(c: dict) -> str:
     n = c.get("out_path_len", -1)
     if n is None or n < 0 or n == 255:
@@ -898,6 +912,7 @@ class ContactsPage(QWidget):
             fl.addWidget(label("Not shared. Request telemetry to get its GPS position.", "sub"))
         self.dl.addWidget(f)
 
+        self._signal_card(c)
         self._telemetry_card(c)
         if t == 1:
             self._permission_card(c)
@@ -935,6 +950,43 @@ class ContactsPage(QWidget):
         b = QPushButton("Waiting for reply…" if busy else "Request telemetry")
         b.setEnabled(not busy and self.app.connected)
         b.clicked.connect(lambda: self.app.request(pk, "telemetry"))
+        row.addWidget(b)
+        row.addStretch(1)
+        fl.addLayout(row)
+        self.dl.addWidget(f)
+
+    def _signal_card(self, c: dict) -> None:
+        pk = c["public_key"]
+        rpt = c.get("type") in (2, 3)
+        f, fl = card("Signal check")
+        last = self.app.store.last_telemetry(pk, "ping")
+        if last:
+            ts, r = last
+            if not r.get("ok"):
+                fl.addWidget(label(f"No reply to the last ping ({when(ts)}). It may be out of range, or (for a person) "
+                                   "not sharing telemetry with you.", "sub", wrap=True))
+            elif r.get("kind") == "trace":
+                rows = [(f"{leg['from']} → {leg['to']}", snr_text(leg.get("snr"))) for leg in r.get("legs", [])]
+                rows.append(("Round trip", f"{r.get('rtt', 0):.1f} s"))
+                fl.addLayout(kv_grid(rows))
+                fl.addWidget(label(f"Pinged {when(ts)}. Each line is how well that hop was heard.", "sub", wrap=True))
+            else:
+                rows = [("Its reply, heard here", snr_text(r.get("snr")) +
+                         (f" · RSSI {r['rssi']} dBm" if r.get("rssi") is not None else "")),
+                        ("Round trip", f"{r.get('rtt', 0):.1f} s")]
+                fl.addLayout(kv_grid(rows))
+                fl.addWidget(label(f"Pinged {when(ts)}. Over several hops this is the last hop's signal.",
+                                   "sub", wrap=True))
+        else:
+            fl.addWidget(label("Measures the signal between you. Repeaters and rooms report both directions." if rpt else
+                               "Asks it for telemetry and measures the reply's signal. It only answers if its "
+                               "telemetry sharing allows you.", "sub", wrap=True))
+        row = QHBoxLayout()
+        busy = self.app.pending.get(pk)
+        b = QPushButton("Pinging…" if busy == "ping" else "Ping")
+        b.setObjectName("primary")
+        b.setEnabled(not busy and self.app.connected)
+        b.clicked.connect(lambda: self.app.ping(pk))
         row.addWidget(b)
         row.addStretch(1)
         fl.addLayout(row)
@@ -2274,6 +2326,7 @@ class MainWindow(QMainWindow):
         r.telemetry.connect(self.on_telemetry)
         r.node_status.connect(self.on_node_status)
         r.busy.connect(self.on_busy)
+        r.ping_result.connect(self.on_ping)
         self.tick = QTimer(self, interval=60000, timeout=self._minute)
         self.tick.start()
         self.on_status("connecting", "")
@@ -2393,6 +2446,22 @@ class MainWindow(QMainWindow):
     def _refresh_contact(self, pk: str) -> None:
         if self.contacts.selected == pk:
             self.contacts.show(pk)
+
+    def ping(self, pk: str) -> None:
+        c = self.radio.contact_map.get(pk)
+        if not c or not self.connected:
+            return
+        self.pending[pk] = "ping"
+        self.radio.call(self.radio.ping, c)
+        self._refresh_contact(pk)
+
+    def on_ping(self, pk: str, res) -> None:
+        name = self.radio.contact_map.get(pk, {}).get("adv_name", "node")
+        if not res or not res.get("ok"):
+            self.show_toast(f"No reply from {name}", 4000)
+        else:
+            self.show_toast(f"{name} replied in {res.get('rtt', 0):.1f} s")
+        self._refresh_contact(pk)
 
     def on_busy(self, pk: str, busy: bool) -> None:
         if not busy:
