@@ -24,7 +24,7 @@ as a MeshCore companion on Linux, so no phone and no extra radio are needed.
 ## Install
 
 ```bash
-git clone <this repository's URL> ~/MeshCommander
+git clone https://github.com/ianrcaraballo-rgb/mesh-commander.git ~/MeshCommander
 cd ~/MeshCommander
 ./radio/setup-radio.sh us      # or: eu   (sets up the MeshCore radio service; about 5 minutes)
 ./install.sh                   # installs the app and its menu entry
